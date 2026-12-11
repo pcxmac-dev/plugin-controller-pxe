@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plugin-controller-pxe"
+version = "0.1.0"  # the plugin's own release (CHANGELOG.md)
+description = "PXE network boot for the Liminal Controller: proxyDHCP, read-only TFTP, iPXE and GRUB menus per machine or group over the Controller's /pxe/ path, BIOS, UEFI and Secure Boot (D56)."
+readme = "README.md"
+# licence: 0BSD (LICENSE; what it and the software it drives ask, LICENSE.md)
+requires-python = ">=3.10"
+# the library it plugs into (machines.plugin, sources.apis, apps.tabs, needs); 1.119.0: the release it was built on
+dependencies = ["liminal-libs>=1.119.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.entry-points."liminal.providers"]
+pxe = "plugin_controller_pxe"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
