@@ -110,7 +110,7 @@ def test_the_boot_path_serves_scripts_and_pinned_files(ready):
     r = ready.http_get("GET", "/pxe/boot.ipxe")
     assert r["status"] == 200 and "boot.ipxe?mac=${net0/mac}" in r["body"]
     r = ready.http_get("GET", "/pxe/boot.ipxe", f"mac={MAC_A}&platform=efi&buildarch=x86_64")
-    assert "menu Lab machines" in r["body"] and f"http://{SERVER}:8780/pxe/files/fedora/vmlinuz" in r["body"]
+    assert "menu Lab machines" in r["body"] and f"http://{SERVER}:{module.CONTROLLER_PORT}/pxe/files/fedora/vmlinuz" in r["body"]
     r = ready.http_get("GET", "/pxe/files/fedora/vmlinuz")
     assert r["status"] == 200 and r["length"] == len(KERNEL) and r["path"].endswith("vmlinuz")
 
