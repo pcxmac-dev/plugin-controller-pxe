@@ -72,7 +72,8 @@ def test_it_is_for_the_windows_host_alone():
 # -- settings and model -------------------------------------------------------------------------------------------------
 def test_nothing_starts_until_the_user_names_the_address_and_the_store(plugin):
     s = plugin.status()
-    assert "set the boot network address (PXE_SERVER_ADDRESS) and the store folder (PXE_STORE) first" == s["why"]
+    assert ("set the boot network address (PXE_SERVER_ADDRESS) and the store folder (PXE_STORE), or another machine's "
+            "TFTP server (PXE_TFTP_SERVER) first") == s["why"]
     with pytest.raises(PermissionError, match="confirm"):
         plugin.start_listeners()
     with pytest.raises(PermissionError, match="PXE_SERVER_ADDRESS"):
@@ -248,3 +249,63 @@ def test_the_apps_stop_and_a_detach_stop_the_listeners(ready):
     ready.start_listeners(confirm=True)
     ready.detach()
     assert not ready._service.running
+
+
+# -- getting started, and boot programs on another machine ---------------------------------------------------------------
+def states(p):
+    return {r[1]: r[2] for r in p.start()["tables"][0]["rows"]}
+
+
+def test_get_started_walks_from_nothing_to_ready(plugin, login, tmp_path):
+    s = plugin.start()
+    assert s["summary"] == "next: The boot network"
+    assert states(plugin)["Start"] == "to do"
+    login.save(module.SERVER, SERVER)
+    login.save(module.STORE, str(tmp_path))
+    assert plugin.start()["summary"] == "next: iPXE, the boot program"
+    for rel, data in (("tftp/bios/undionly.kpxe", b"U"), ("tftp/x64/ipxe.efi", b"E")):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(data)
+        plugin.pin_file(rel, sha(data), confirm=True)
+    plugin.save_model(model_json())
+    st = states(plugin)
+    assert st["The firewall"] == "yours to check" and st["Which PCs"] == st["What they boot"] == "done"
+    assert plugin.start()["summary"] == "next: Start"
+    plugin.start_listeners(confirm=True)
+    try:
+        assert plugin.start()["summary"] == "ready: restart a PC with network boot"
+    finally:
+        plugin.stop_listeners()
+
+
+def test_with_tftp_elsewhere_no_store_is_needed_and_69_is_not_bound(plugin, login, fake_sockets):
+    login.save(module.SERVER, SERVER)
+    login.save(module.TFTP_SERVER, "192.0.2.40")
+    plugin.save_model(model_json())
+    assert plugin._not_ready() == "" and plugin.firewall_rule()["ports"] == [67, 4011]
+    assert states(plugin)["Boot programs on another machine"] == "done"
+    assert plugin.dry_run(MAC_A, 7)["boot_file"] == "x64/ipxe.efi"
+    plugin.start_listeners(confirm=True)
+    try:
+        assert [s.bound for s in fake_sockets.made] == [(SERVER, 67), (SERVER, 4011)]
+        s67 = fake_sockets.made[0]
+        s67.inbox.put((dhcp.request(MAC_A, arch_code=7), ("0.0.0.0", 68)))
+        assert wait_for(lambda: s67.sent) and s67.sent[0][0][20:24] == bytes((192, 0, 2, 40))
+    finally:
+        plugin.stop_listeners()
+
+
+def test_a_remote_file_is_not_served_here(ready):
+    d = json.loads(model_json())
+    d["images"].append({"name": "nas", "kind": "chain", "files": [{"name": "m.ipxe", "url": "http://192.0.2.20/m.ipxe"}]})
+    ready.save_model(json.dumps(d))
+    r = ready.http_get("GET", "/pxe/files/nas/m.ipxe")
+    assert r["status"] == 404 and "reads it from http://192.0.2.20/m.ipxe" in r["body"]
+    row = next(r for r in ready.images()["tables"][0]["rows"] if r[0] == "nas")
+    assert row[5] == "192.0.2.20" and row[6] == "on another machine: not checked here"
+
+
+def test_a_server_address_that_is_not_ipv4_is_refused(plugin, login, tmp_path):
+    login.save(module.SERVER, "boot.lan")
+    login.save(module.STORE, str(tmp_path))
+    assert "plain IPv4" in plugin._not_ready()

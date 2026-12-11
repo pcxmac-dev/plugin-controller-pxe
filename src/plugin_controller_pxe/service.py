@@ -56,36 +56,39 @@ class Service:
             raise
         return s
 
-    def start(self, address: str, dhcp_config, tftp_resolve) -> None:
-        """Bind the three ports on `address` and start their threads. `dhcp_config()` gives the current dhcp.Config,
-        `tftp_resolve(rel)` (reader, closer, size) or raises tftp.TftpRefused. Any port that cannot be bound stops
-        the others again (OSError raised, in words)."""
+    def start(self, address: str, dhcp_config, tftp_resolve=None) -> None:
+        """Bind the ports on `address` and start their threads. `dhcp_config()` gives the current dhcp.Config,
+        `tftp_resolve(rel)` (reader, closer, size) or raises tftp.TftpRefused; None when the boot programs are on
+        another machine's TFTP server, and then 69 is not bound. Any port that cannot be bound stops the others
+        again (OSError raised, in words)."""
         with self._lock:
             if self.running:
                 raise RuntimeError(f"already listening on {self.address}")
             self._stop.clear()
+            ports = PORTS if tftp_resolve is not None else PORTS[:2]
             opened = []
             try:
-                for port in PORTS:
+                for port in ports:
                     opened.append(self._udp(address, port, broadcast=port == dhcp.SERVER_PORT))
             except OSError as e:
                 for s in opened:
                     s.close()
-                raise OSError(f"could not listen on {address} (UDP {', '.join(map(str, PORTS))}): {e}") from None
+                raise OSError(f"could not listen on {address} (UDP {', '.join(map(str, ports))}): {e}") from None
             self._sockets = opened
-            proxy67, proxy4011, tftp69 = opened
             self._threads = [
-                threading.Thread(target=self._dhcp_loop, args=(proxy67, dhcp.SERVER_PORT, dhcp_config),
+                threading.Thread(target=self._dhcp_loop, args=(opened[0], dhcp.SERVER_PORT, dhcp_config),
                                  name="pxe-proxydhcp-67", daemon=True),
-                threading.Thread(target=self._dhcp_loop, args=(proxy4011, dhcp.PROXY_PORT, dhcp_config),
+                threading.Thread(target=self._dhcp_loop, args=(opened[1], dhcp.PROXY_PORT, dhcp_config),
                                  name="pxe-proxydhcp-4011", daemon=True),
-                threading.Thread(target=self._tftp_loop, args=(tftp69, address, tftp_resolve), name="pxe-tftp",
-                                 daemon=True),
             ]
+            if tftp_resolve is not None:
+                self._threads.append(threading.Thread(target=self._tftp_loop, args=(opened[2], address, tftp_resolve),
+                                                      name="pxe-tftp", daemon=True))
             self.running, self.address = True, address
             for t in self._threads:
                 t.start()
-            self.note(f"listening on {address}: UDP 67, 4011 (proxyDHCP) and 69 (TFTP)")
+            self.note(f"listening on {address}: UDP 67, 4011 (proxyDHCP)"
+                      + (" and 69 (TFTP)" if tftp_resolve is not None else "; TFTP is another machine's"))
 
     def stop(self) -> bool:
         """Stop every listener and transfer; whether all threads ended within JOIN_S each."""

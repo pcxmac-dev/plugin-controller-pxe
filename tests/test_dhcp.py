@@ -87,3 +87,10 @@ def test_answer_any_answers_an_unlisted_pxe_client():
 def test_a_long_option_split_by_rfc_3396_is_read_whole():
     raw = dhcp._opt(60, b"PXEClient" + b"x" * 300)
     assert raw[1] == 255 and dhcp._options(raw + b"\xff")[60] == b"PXEClient" + b"x" * 300
+
+
+def test_boot_programs_on_another_machines_tftp_server_are_pointed_to():
+    r = dhcp.answer(dhcp.request(MAC_A, arch_code=7), 67, ("0.0.0.0", 68), config(next_server="192.0.2.40"))
+    p = dhcp.parse(r.data)
+    assert r.data[20:24] == ipaddress.IPv4Address("192.0.2.40").packed and p.options[66] == b"192.0.2.40"
+    assert p.options[54] == ipaddress.IPv4Address(SERVER).packed  # the answer is still this proxy's

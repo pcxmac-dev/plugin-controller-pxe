@@ -18,12 +18,22 @@ from dataclasses import asdict, dataclass, field, replace
 
 from .arch import ARCHES
 
-KINDS = ("linux", "iso", "windows", "efi", "kernel")
+KINDS = ("linux", "iso", "windows", "chain", "kernel")
 # linux: a kernel, initrds and arguments (iPXE `kernel`/`initrd`; GRUB `linux`/`initrd` under Secure Boot)
-# iso: one ISO booted by iPXE's `sanboot` over HTTP (ranges)
+# iso: one ISO or SAN disk booted by iPXE's `sanboot`: over HTTP (ranges), or an iSCSI target (iscsi:)
 # windows: WinPE or Windows setup through wimboot (iPXE `initrd` of each file by its name)
-# efi: an EFI program chained (memtest86+'s EFI build, another loader)
+# chain: something chained: an EFI program (memtest86+'s EFI build, another loader), or another server's iPXE script
+#   (hand-off to a boot server elsewhere on the LAN)
 # kernel: a kernel alone (memtest86+'s BIOS build)
+#
+# Resources may live on other machines (the user, 2026-12-10: "resources can be on other computers, but plugin
+# facilitates network PXE boot for clients on lan"): a file with a `url` is fetched by the client from there, not
+# served here, and has no pin (this plugin cannot check another server's bytes; https is preferred where offered).
+# The schemes are the ones iPXE fetches or boots from: http, https, tftp, nfs (an iPXE built with NFS) and iscsi
+# (sanboot). SMB is not one: iPXE has no SMB, so a Windows share is reached from WinPE itself, after it boots.
+SCHEMES = ("http", "https", "tftp", "nfs", "iscsi")
+URL = re.compile(r"^(http|https|tftp|nfs)://[A-Za-z0-9.-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~%!+,=:@/-]*)?$"
+                 r"|^iscsi:[A-Za-z0-9.-]*:[A-Za-z0-9]*:[0-9]*:[0-9]*:[A-Za-z0-9.:_-]+$")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MAC = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -63,8 +73,13 @@ def _title(value, fallback: str) -> str:
 @dataclass(frozen=True)
 class File:
     name: str  # its name on the HTTP path and, for windows, the name wimboot is given (BCD, boot.sdi, boot.wim)
-    sha256: str  # pinned: the file is served only while its bytes have this hash
+    sha256: str = ""  # pinned: a file served here only while its bytes have this hash ("" for a remote one)
     role: str = ""  # linux: kernel | initrd; otherwise ""
+    url: str = ""  # on another machine: the client fetches it from there, and nothing is served here
+
+    @property
+    def remote(self) -> bool:
+        return bool(self.url)
 
 
 @dataclass(frozen=True)
@@ -140,19 +155,28 @@ def _image(d: dict) -> Image:
         if not isinstance(fname, str) or not NAME.match(fname):
             raise ModelError(f"image {name}: file name {fname!r} is not a plain file name")
         sha = str(f.get("sha256") or "").lower()
-        if not SHA256.match(sha):
-            raise ModelError(f"image {name}: file {fname} has no pinned sha256")
+        url = str(f.get("url") or "")
+        if url:
+            if not URL.match(url):
+                raise ModelError(f"image {name}: file {fname}: {url!r} is not an address iPXE boots from "
+                                 f"({', '.join(SCHEMES)}; no quotes, spaces or $)")
+            if url.startswith("iscsi:") and kind != "iso":
+                raise ModelError(f"image {name}: an iSCSI target is booted by sanboot: kind iso")
+            if sha and not SHA256.match(sha):
+                raise ModelError(f"image {name}: file {fname}: sha256 {sha!r}")
+        elif not SHA256.match(sha):
+            raise ModelError(f"image {name}: file {fname} has no pinned sha256 (or a url on another machine)")
         role = str(f.get("role") or "")
         if role not in ("", "kernel", "initrd"):
             raise ModelError(f"image {name}: file {fname} role {role!r}")
-        files.append(File(fname, sha, role))
+        files.append(File(fname, sha, role, url))
     if not files:
         raise ModelError(f"image {name}: no files")
     if len({f.name for f in files}) != len(files):
         raise ModelError(f"image {name}: a file named twice")
     if kind == "linux" and [f.role for f in files].count("kernel") != 1:
         raise ModelError(f"image {name}: a linux image has exactly one file of role kernel")
-    if kind in ("iso", "efi", "kernel") and len(files) != 1:
+    if kind in ("iso", "chain", "kernel") and len(files) != 1:
         raise ModelError(f"image {name}: a {kind} image is one file")
     arches = tuple(d.get("arches") or ("bios", "x64"))
     if not arches or any(a not in ARCHES for a in arches):

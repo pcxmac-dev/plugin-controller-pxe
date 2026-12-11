@@ -120,6 +120,8 @@ def handle(ctx: Context, method: str, path: str, query: str = "", range_header: 
             f = img.file(parts[2]) if img else None
             if f is None:
                 return _text(404, f"no file {parts[2]} in image {parts[1]}")
+            if f.remote:
+                return _text(404, f"{f.name} is not served here: the client reads it from {f.url}")
             return _file(ctx.store.pinned(f"images/{img.name}/{f.name}", f.sha256), range_header)
         if rest.startswith("tftp/"):
             rel = clean_path(rest[len("tftp/"):])

@@ -10,6 +10,8 @@
 Names and titles were checked by the model (model.NAME, TITLE_BAD), so nothing here quotes or escapes."""
 from __future__ import annotations
 
+import re
+
 from .arch import ARM64, BIOS, X64
 from .model import LOCAL, SHELL, Image, Model
 
@@ -36,23 +38,29 @@ def _local(arch: str) -> list[str]:
     return ["sanboot --no-describe --drive 0x80 || exit"] if arch == BIOS else ["exit"]
 
 
+def where(image: Image, f, base: str) -> str:
+    """Where the client reads a file: its own address on another machine, else this Controller's /pxe/files/."""
+    return f.url or f"{base}/files/{image.name}/{f.name}"
+
+
 def _boot(image: Image, base: str, arch: str) -> list[str]:
-    url = f"{base}/files/{image.name}"
     if image.kind == "linux":
         kernel = next(f for f in image.files if f.role == "kernel")
         initrds = [f for f in image.files if f.role != "kernel"]
         args = " ".join(x for x in (" ".join(f"initrd={f.name}" for f in initrds) if arch != BIOS else "",
                                     image.args) if x)
-        lines = [f"kernel {url}/{kernel.name}" + (f" {args}" if args else "")]
-        lines += [f"initrd {url}/{f.name}" for f in initrds]
+        lines = [f"kernel --name {kernel.name} {where(image, kernel, base)}" + (f" {args}" if args else "")]
+        lines += [f"initrd --name {f.name} {where(image, f, base)}" for f in initrds]
         return [*lines, "boot"]
+    one = image.files[0]
     if image.kind == "iso":
-        return [f"sanboot --no-describe {url}/{image.files[0].name}"]
+        return [f"sanboot --no-describe {where(image, one, base)}"]
     if image.kind == "windows":
-        return [f"kernel {base}/files/_tools/wimboot", *(f"initrd {url}/{f.name} {f.name}" for f in image.files), "boot"]
-    if image.kind == "efi":
-        return [f"chain {url}/{image.files[0].name}"]
-    return [f"kernel {url}/{image.files[0].name}" + (f" {image.args}" if image.args else ""), "boot"]  # kernel
+        return [f"kernel {base}/files/_tools/wimboot",
+                *(f"initrd {where(image, f, base)} {f.name}" for f in image.files), "boot"]
+    if image.kind == "chain":
+        return [f"chain {where(image, one, base)}"]
+    return [f"kernel {where(image, one, base)}" + (f" {image.args}" if image.args else ""), "boot"]  # kernel
 
 
 def _offered(model: Model, names, arch: str) -> list[Image]:
@@ -103,6 +111,13 @@ def ipxe_script(model: Model, mac: str, arch: str, http_base: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _grub_path(url: str) -> str:
+    """GRUB's spelling of a remote file, (http,host:port)/path or (tftp,host)/path; "" for what GRUB cannot read
+    (https, nfs, iscsi)."""
+    m = re.match(r"^(http|tftp)://([A-Za-z0-9.-]+(?::\d+)?)(/.*)?$", url)
+    return f"({m.group(1)},{m.group(2)}){m.group(3) or '/'}" if m else ""
+
+
 def grub_config(model: Model, mac: str, server: str, port: int) -> str:
     """GRUB's config for a Secure Boot client: its signed linux images by HTTP, then the local disk (exit to the
     firmware). `mac` "" for the plain grub.cfg (an unknown machine: the default group)."""
@@ -127,11 +142,15 @@ def grub_config(model: Model, mac: str, server: str, port: int) -> str:
         if img.kind != "linux" or not img.signed:
             lines.append(f"# {img.name}: left out, its {img.kind} boot is not signed for Secure Boot")
             continue
-        root = f"(http,{server}:{port})/pxe/files/{img.name}"
+        paths = {f.name: _grub_path(f.url) if f.url else f"(http,{server}:{port})/pxe/files/{img.name}/{f.name}"
+                 for f in img.files}
+        if not all(paths.values()):
+            lines.append(f"# {img.name}: left out, GRUB reads only http:// and tftp:// addresses, not its files' ones")
+            continue
         kernel = next(f for f in img.files if f.role == "kernel")
-        initrds = " ".join(f"{root}/{f.name}" for f in img.files if f.role != "kernel")
+        initrds = " ".join(paths[f.name] for f in img.files if f.role != "kernel")
         entries.append((img.name, [f"menuentry '{img.title}' --id {img.name} {{",
-                                   f"  linux {root}/{kernel.name}" + (f" {img.args}" if img.args else ""),
+                                   f"  linux {paths[kernel.name]}" + (f" {img.args}" if img.args else ""),
                                    *([f"  initrd {initrds}"] if initrds else []), "}"]))
     ids = [e[0] for e in entries]
     lines.append(f"set default={default if default in ids else LOCAL}")

@@ -110,6 +110,7 @@ class Config:
     allowed: frozenset[str]  # MACs answered (aa:bb:..)
     answer_any: bool = False  # every PXE client, listed or not
     secure_boot: object = None  # mac -> bool (the model's), None: never
+    next_server: str = ""  # another machine's TFTP server holding the boot programs ("": this plugin's own)
 
 
 @dataclass(frozen=True)
@@ -145,15 +146,17 @@ def answer(data: bytes, port: int, source: tuple[str, int], config: Config) -> R
     if len(raw_boot) > 127:
         raise Refused(f"{p.mac}: the boot file's name is longer than the file field (127 bytes)")
     server = ipaddress.IPv4Address(config.server).packed
+    tftp_host = config.next_server or config.server
+    boot_server = ipaddress.IPv4Address(tftp_host).packed
     reply_kind = OFFER if port == SERVER_PORT else ACK
-    header = HEADER.pack(2, 1, 6, 0, p.xid, 0, p.flags, b"\0" * 4, b"\0" * 4, server,
+    header = HEADER.pack(2, 1, 6, 0, p.xid, 0, p.flags, b"\0" * 4, b"\0" * 4, boot_server,
                          ipaddress.IPv4Address(p.giaddr).packed, p.chaddr,
-                         config.server.encode("ascii"), raw_boot)
+                         tftp_host.encode("ascii"), raw_boot)
     opts = _opt(53, bytes((reply_kind,))) + _opt(54, server)
     opts += _opt(60, HTTP if client.http else PXE)
     if 97 in p.options:
         opts += _opt(97, p.options[97])  # the client's GUID, echoed (PXE 2.1 asks for it)
-    opts += _opt(66, config.server.encode("ascii")) + _opt(67, raw_boot)
+    opts += _opt(66, tftp_host.encode("ascii")) + _opt(67, raw_boot)
     if not client.http:
         opts += _opt(43, bytes((6, 1, DISCOVERY_CONTROL_BOOT_FILE, 255)))
     body = header + COOKIE + opts + b"\xff"

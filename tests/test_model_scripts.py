@@ -79,9 +79,9 @@ def test_a_menu_offers_only_its_architectures_images_then_the_disk_and_the_shell
     for item in ("item fedora Fedora netinstall", "item gentoo Gentoo minimal", "item winpe Windows PE",
                  "item memtest memtest86+", "item local Local disk", "item shell iPXE shell"):
         assert item in efi
-    assert (f"kernel {BASE}/files/fedora/vmlinuz initrd=initrd.img inst.repo=https://example.invalid/os ip=dhcp"
-            in efi)
-    assert f"initrd {BASE}/files/fedora/initrd.img" in efi
+    assert (f"kernel --name vmlinuz {BASE}/files/fedora/vmlinuz initrd=initrd.img inst.repo=https://example.invalid/os "
+            "ip=dhcp" in efi)
+    assert f"initrd --name initrd.img {BASE}/files/fedora/initrd.img" in efi
     assert f"sanboot --no-describe {BASE}/files/gentoo/install.iso" in efi
     assert f"kernel {BASE}/files/_tools/wimboot\ninitrd {BASE}/files/winpe/BCD BCD\ninitrd {BASE}/files/winpe/boot.wim boot.wim\nboot" in efi
     assert f"chain {BASE}/files/memtest/memtest64.efi" in efi
@@ -117,3 +117,52 @@ def test_grub_under_secure_boot_offers_only_signed_linux_kernels():
     assert "  initrd (http,192.0.2.5:8780)/pxe/files/fedora/initrd.img" in g
     assert "# gentoo: left out, its iso boot is not signed for Secure Boot" in g
     assert "set default=local" in g and "menuentry 'Local disk' --id local {\n  exit\n}" in g
+
+
+# -- resources on other machines (the user, 2026-12-10: "resources can be on other computers") --------------------------
+def remote_model() -> M.Model:
+    d = model_dict()
+    d["images"] += [
+        {"name": "nas-fedora", "kind": "linux", "arches": ["x64"], "signed": True,
+         "files": [{"name": "vmlinuz", "role": "kernel", "url": "http://192.0.2.20:8080/fedora/vmlinuz"},
+                   {"name": "initrd.img", "role": "initrd", "url": "http://192.0.2.20:8080/fedora/initrd.img"}]},
+        {"name": "san", "kind": "iso", "arches": ["bios", "x64"],
+         "files": [{"name": "disk", "url": "iscsi:192.0.2.30::::iqn.2026-12.lan.nas:boot"}]},
+        {"name": "other-pxe", "kind": "chain", "arches": ["bios", "x64"],
+         "files": [{"name": "menu.ipxe", "url": "https://boot.example.org/menu.ipxe"}]},
+        {"name": "tls-only", "kind": "linux", "arches": ["x64"], "signed": True,
+         "files": [{"name": "vmlinuz", "role": "kernel", "url": "https://192.0.2.20/vmlinuz"}]},
+    ]
+    d["groups"].append({"name": "remote", "images": ["nas-fedora", "san", "other-pxe", "tls-only"]})
+    d["machines"].append({"mac": "aa:bb:cc:dd:ee:09", "group": "remote", "secure_boot": True})
+    return M.parse(json.dumps(d))
+
+
+def test_remote_files_are_read_by_the_client_from_their_own_server():
+    s = scripts.ipxe_script(remote_model(), "aa:bb:cc:dd:ee:09", "x64", BASE)
+    assert "kernel --name vmlinuz http://192.0.2.20:8080/fedora/vmlinuz initrd=initrd.img" in s
+    assert "initrd --name initrd.img http://192.0.2.20:8080/fedora/initrd.img" in s
+    assert "sanboot --no-describe iscsi:192.0.2.30::::iqn.2026-12.lan.nas:boot" in s
+    assert "chain https://boot.example.org/menu.ipxe" in s
+
+
+def test_grub_reads_remote_http_but_leaves_out_what_it_cannot_reach():
+    g = scripts.grub_config(remote_model(), "aa:bb:cc:dd:ee:09", "192.0.2.5", 8780)
+    assert "  linux (http,192.0.2.20:8080)/fedora/vmlinuz" in g
+    assert "  initrd (http,192.0.2.20:8080)/fedora/initrd.img" in g
+    assert "# tls-only: left out, GRUB reads only http:// and tftp://" in g
+
+
+@pytest.mark.parametrize("url, kind, words", [
+    ("smb://nas/share/boot.wim", "windows", "not an address"),
+    ("http://nas/a b", "linux", "not an address"),
+    ("http://nas/${x}", "linux", "not an address"),
+    ("javascript:alert(1)", "chain", "not an address"),
+    ("iscsi:192.0.2.30::::iqn.x", "chain", "sanboot"),
+])
+def test_a_remote_address_iPXE_cannot_boot_from_is_refused(url, kind, words):
+    d = model_dict()
+    role = "kernel" if kind == "linux" else ""
+    d["images"].append({"name": "x", "kind": kind, "files": [{"name": "f", "url": url, "role": role}]})
+    with pytest.raises(M.ModelError, match=words):
+        M.parse(json.dumps(d))

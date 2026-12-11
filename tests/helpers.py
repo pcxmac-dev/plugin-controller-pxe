@@ -27,7 +27,7 @@ def model_dict() -> dict:
              "files": [{"name": "install.iso", "sha256": sha(ISO)}]},
             {"name": "winpe", "kind": "windows", "title": "Windows PE", "arches": ["x64"],
              "files": [{"name": "BCD", "sha256": sha(BCD)}, {"name": "boot.wim", "sha256": sha(WIM)}]},
-            {"name": "memtest", "kind": "efi", "title": "memtest86+", "arches": ["x64"],
+            {"name": "memtest", "kind": "chain", "title": "memtest86+", "arches": ["x64"],
              "files": [{"name": "memtest64.efi", "sha256": sha(b"mt")}]},
         ],
         "groups": [

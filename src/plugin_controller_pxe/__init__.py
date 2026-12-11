@@ -42,6 +42,7 @@ LIBS_FLOOR = "1.119.0"
 SERVER = "PXE_SERVER_ADDRESS"
 STORE = "PXE_STORE"
 ANSWER_ANY = "PXE_ANSWER_ANY"
+TFTP_SERVER = "PXE_TFTP_SERVER"
 MODEL = "PXE_MODEL"  # kept: images, groups, machines (model.dump)
 PINS = "PXE_PINS"  # kept: store-relative path -> sha256 of the boot programs and wimboot
 YES = "yes"
@@ -54,6 +55,8 @@ KEYS = (
            hint="this machine's IPv4 address on the network the clients boot from (the listeners bind to it alone)"),
     KeyVar(STORE, label="Store folder", secret=False,
            hint="the folder that holds tftp/, tools/ and images/ (the boot files); yours to name"),
+    KeyVar(TFTP_SERVER, label="TFTP server elsewhere", secret=False,
+           hint="optional: another machine's IPv4 address whose TFTP server holds the boot programs; empty: this plugin's"),
     KeyVar(ANSWER_ANY, label="Answer any PXE client", secret=False,
            hint="yes: every PXE client on the boot network is answered; otherwise only the listed machines"),
 )
@@ -62,6 +65,16 @@ KEYS = (
 def exactly(value) -> bool:
     """A second confirmation as the page sends it: JSON true and nothing else."""
     return value is True
+
+
+def _ipv4(text: str) -> bool:
+    import ipaddress
+
+    try:
+        ipaddress.IPv4Address(str(text))
+        return True
+    except ValueError:
+        return False
 
 
 def _table(title: str, columns: list[str], rows: list[list], empty: str, note: str = "") -> dict:
@@ -91,12 +104,12 @@ class PxePlugin(MachinePlugin):
         ("internet", "yes", "part", "fetching boot programs and images from their makers, on your click"),
         ("disk", ">= 2 GiB", "part", "the store folder's images (an ISO more)"),
     )
-    TABS = (Tab("machines", "Machines", "machines", 10.0), Tab("menus", "Menus", "menus", 30.0),
+    TABS = (Tab("start", "Get started", "start", 5.0), Tab("machines", "Machines", "machines", 10.0), Tab("menus", "Menus", "menus", 30.0),
             Tab("images", "Images", "images", 30.0), Tab("events", "Events", "events", 5.0))
-    HOOKS = (*MachinePlugin.HOOKS, "machines", "menus", "images", "events", "preview", "dry_run", "firewall_rule",
+    HOOKS = (*MachinePlugin.HOOKS, "start", "machines", "menus", "images", "events", "preview", "dry_run", "firewall_rule",
              "set_machine", "remove_machine", "save_model", "fetch_source", "pin_file", "start_listeners",
              "stop_listeners", "http_get")
-    READ_HOOKS = ("machines", "menus", "images", "events", "preview", "dry_run", "firewall_rule")
+    READ_HOOKS = ("start", "machines", "menus", "images", "events", "preview", "dry_run", "firewall_rule")
     SERVICE_HOOKS = ("http_get",)  # the Controller's /pxe/ route asks it
     PAGE_ONLY_HOOKS = ("set_machine", "remove_machine", "save_model", "fetch_source", "pin_file", "start_listeners",
                        "stop_listeners")
@@ -149,9 +162,16 @@ class PxePlugin(MachinePlugin):
         why = []
         if not self.setting(SERVER):
             why.append(f"the boot network address ({SERVER})")
-        if not self.setting(STORE):
-            why.append(f"the store folder ({STORE})")
+        elif not _ipv4(self.setting(SERVER)):
+            why.append(f"a plain IPv4 address in {SERVER}")
+        if self.setting(TFTP_SERVER) and not _ipv4(self.setting(TFTP_SERVER)):
+            why.append(f"a plain IPv4 address in {TFTP_SERVER}")
+        if not self.setting(STORE) and not self.setting(TFTP_SERVER):
+            why.append(f"the store folder ({STORE}), or another machine's TFTP server ({TFTP_SERVER})")
         return ("set " + " and ".join(why) + " first") if why else ""
+
+    def own_tftp(self) -> bool:
+        return not self.setting(TFTP_SERVER)
 
     # -- the machine hooks -----------------------------------------------------------------------------------------------
     def not_for_here(self) -> str:
@@ -175,7 +195,9 @@ class PxePlugin(MachinePlugin):
                  ["Answers", "every PXE client" if self.setting(ANSWER_ANY) == YES else "listed machines only"],
                  ["Listening", f"yes, on {svc.address}: UDP 67, 4011, 69" if svc.running else "no"],
                  ["Boot path", f"http://{self.setting(SERVER) or '<address>'}:{CONTROLLER_PORT}/pxe/"],
-                 ["Firewall rule", f"inbound UDP 67, 69, 4011 from LocalSubnet ({FIREWALL_RULE['name']})"]]
+                 ["TFTP", f"another machine's, {self.setting(TFTP_SERVER)}" if not self.own_tftp() else "this plugin's"],
+                 ["Firewall rule", "inbound UDP " + ", ".join(map(str, self.firewall_rule()["ports"]))
+                  + " from LocalSubnet"]]
         summary = (f"{len(m.machines)} machine{'s' if len(m.machines) != 1 else ''}, {len(m.groups)} menu"
                    f"{'s' if len(m.groups) != 1 else ''}, {len(m.images)} image{'s' if len(m.images) != 1 else ''}; "
                    + ("listening" if svc.running else "not listening"))
@@ -192,6 +214,44 @@ class PxePlugin(MachinePlugin):
                                                           + json.dumps(FIREWALL_RULE)}]
 
     # -- the tabs (reads) ------------------------------------------------------------------------------------------------
+    def start(self) -> dict:
+        """Get started (the user, 2026-12-10: "basically it allows netboot from other pcs and the plugin serves as a way
+        to get that started"): each step to network-boot a PC of the LAN from here, its state read now, and what to do
+        next, in order. Nothing here changes anything."""
+        m, st, pins, own = self.model(), self.store(), self.pins(), self.own_tftp()
+        server = self.setting(SERVER)
+        steps = []
+
+        def step(title, done, todo, action=None):
+            steps.append([len(steps) + 1, title, "done" if done else "to do", "–" if done else todo, action or "–"])
+
+        step("The boot network", bool(server) and _ipv4(server),
+             f"set {SERVER} to this machine's address on the LAN the PCs boot from")
+        if own:
+            step("Where the boot files are kept", bool(st), f"set {STORE} (or {TFTP_SERVER}: a TFTP server elsewhere)")
+            ipxe = [r for r in ("tftp/bios/undionly.kpxe", "tftp/x64/ipxe.efi") if r in pins]
+            step("iPXE, the boot program", len(ipxe) == 2,
+                 "fetch iPXE on the Images tab, read the hashes, pin both files",
+                 {"form": "fetch-source", "title": "Fetch iPXE", "values": {"source": "ipxe"}})
+        else:
+            step("Boot programs on another machine", True, "")
+        rule = self.firewall_rule()
+        step("The firewall", False,
+             f"on the Windows firewall's page: inbound UDP {', '.join(map(str, rule['ports']))} from {rule['remote']}")
+        steps[-1][2] = "yours to check"  # no firewall hook reads or takes another plugin's rule yet
+        step("Which PCs", bool(m.machines) or self.setting(ANSWER_ANY) == YES,
+             f"list a PC's MAC on the Machines tab (or set {ANSWER_ANY}=yes)")
+        boots = any(scripts.offers(m, x.mac, a) for x in m.machines for a in ("bios", "x64", "arm64")) or bool(m.default_group)
+        step("What they boot", boots, "add an image (here or on another machine's server), a menu, and give a PC one")
+        running = self._service.running
+        step("Start", running, "start proxyDHCP" + (" and TFTP" if own else "") + " (confirmed: every PC on the LAN sees it)",
+             None if running or self._not_ready() else {"hook": "start_listeners", "title": "Start", "confirm": True})
+        step("Boot a PC", False, "set the PC's firmware to network (PXE) boot first, then restart it; the Events tab shows it")
+        steps[-1][2] = "on the PC"
+        nxt = next((s for s in steps if s[2] == "to do"), None)
+        return {"summary": f"next: {nxt[1]}" if nxt else "ready: restart a PC with network boot",
+                "tables": [_table("Get started", ["#", "Step", "State", "What to do", ""], steps, "")]}
+
     def machines(self) -> dict:
         m = self.model()
         rows = [[x.mac, x.name or "–", x.image or x.group or (f"{m.default_group} (default)" if m.default_group
@@ -214,15 +274,19 @@ class PxePlugin(MachinePlugin):
         rows = []
         for i in m.images:
             ok = "–"
-            if st is not None:
+            remote = sorted({f.url.split("/")[2] if "://" in f.url else f.url.split(":")[1] for f in i.files if f.remote})
+            if all(f.remote for f in i.files):
+                ok = "on another machine: not checked here"
+            elif st is not None:
                 ok = "ok"
-                for f in i.files:
+                for f in (f for f in i.files if not f.remote):
                     try:
                         st.pinned(f"images/{i.name}/{f.name}", f.sha256)
                     except (NotPinned, tftp.TftpRefused) as e:
                         ok = str(e)
                         break
-            rows.append([i.name, i.kind, ", ".join(i.arches), "yes" if i.signed else "–", len(i.files), ok])
+            rows.append([i.name, i.kind, ", ".join(i.arches), "yes" if i.signed else "–", len(i.files),
+                         ", ".join(["here"] * any(not f.remote for f in i.files) + remote), ok])
         boot = []
         for s in catalog.SOURCES:
             for rel, _url, _role in s.files:
@@ -232,7 +296,7 @@ class PxePlugin(MachinePlugin):
                         state = "pinned" if rel in pins else ("fetched, not pinned" if st.exists(rel) else "missing")
                     boot.append([rel, s.title, state, s.licence])
         sources = [[s.id, s.title, ", ".join(s.needs) or "–", s.note] for s in catalog.SOURCES]
-        return {"tables": [_table("Images", ["Image", "Kind", "Architectures", "Signed", "Files", "Files check"], rows,
+        return {"tables": [_table("Images", ["Image", "Kind", "Architectures", "Signed", "Files", "Where", "Files check"], rows,
                                   "No image yet."),
                            _table("Boot programs", ["File", "From", "State", "Licence"], boot, ""),
                            _table("Sources", ["Source", "What", "You name", "Note"], sources, "")]}
@@ -260,7 +324,11 @@ class PxePlugin(MachinePlugin):
         return {"answered": True, "boot_file": reply.boot_file, "to": list(reply.to)}
 
     def firewall_rule(self) -> dict:
-        return dict(FIREWALL_RULE)
+        rule = dict(FIREWALL_RULE)
+        if not self.own_tftp():
+            rule["ports"] = [67, 4011]
+            rule["name"] = "Liminal PXE (proxyDHCP)"
+        return rule
 
     # -- changes (the page's) --------------------------------------------------------------------------------------------
     def set_machine(self, mac, name="", group="", image="", secure_boot="", once=False) -> dict:
@@ -340,7 +408,8 @@ class PxePlugin(MachinePlugin):
         m = self.model()
         server = self.setting(SERVER) or "0.0.0.0"
         return dhcp.Config(server, f"http://{server}:{CONTROLLER_PORT}{boothttp.PREFIX}",
-                           frozenset(x.mac for x in m.machines), self.setting(ANSWER_ANY) == YES, m.secure_boot)
+                           frozenset(x.mac for x in m.machines), self.setting(ANSWER_ANY) == YES, m.secure_boot,
+                           self.setting(TFTP_SERVER))
 
     def _tftp_resolve(self, rel: str):
         ctx = self.context()
@@ -367,7 +436,7 @@ class PxePlugin(MachinePlugin):
         if note:
             raise PermissionError(note)
         self.model()  # a wrong model refuses the start (ModelError)
-        self._service.start(self.setting(SERVER), self._dhcp_config, self._tftp_resolve)
+        self._service.start(self.setting(SERVER), self._dhcp_config, self._tftp_resolve if self.own_tftp() else None)
         return {"listening": self._service.address}
 
     def stop_listeners(self) -> dict:
